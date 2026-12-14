@@ -10,7 +10,6 @@ Adventure Map is a crowdsourced social map for hikers, explorers, and off-road a
 
 ### Drawing & Navigation
 * **Freehand Trail Engine:** Paint custom, continuous trails directly on the map with categorized brushes (Normal/Blue, Moderate/Yellow, Danger/Red).
-* **AI Auto-Routing:** The moment you draw a normal path, an AI engine (Powered by OSRM) instantly snaps your hand-drawn line to the nearest real-world roads and hiking trails.
 * **Live GPS Tracking:** Hit "Start Tracking" on mobile to automatically paint the trail behind you as you walk in real-time.
 
 ### Social & Community
@@ -22,7 +21,6 @@ Adventure Map is a crowdsourced social map for hikers, explorers, and off-road a
 - **Frontend:** React, Vite, MapLibre GL JS
 - **Backend:** Node.js, Express.js
 - **Database:** MongoDB (Mongoose)
-- **AI Routing:** Open Source Routing Machine (OSRM) API
 - **Authentication:** Google OAuth2
 
 ## Installation & Setup

@@ -65,48 +65,9 @@ function App() {
     setIsAddingPlace(false);
   };
 
-  const handleDrawFreehand = async (path) => {
+  const handleDrawFreehand = (path) => {
     if (path.length <= 1) return;
-    
-    const strokeId = Date.now() + Math.random(); // Unique ID for this optimistic stroke
-    
-    // Optimistically draw the exact path the user drew immediately
-    setTrailStrokes(prev => [...prev, { id: strokeId, type: currentTrailType, path }]);
-
-    if (currentTrailType === 'normal') {
-      const maxPoints = 50;
-      let downsampled = path;
-      if (path.length > maxPoints) {
-        const step = Math.ceil(path.length / maxPoints);
-        downsampled = [];
-        for (let j = 0; j < path.length; j += step) {
-          downsampled.push(path[j]);
-        }
-        if (downsampled[downsampled.length - 1] !== path[path.length - 1]) {
-          downsampled.push(path[path.length - 1]);
-        }
-      }
-
-      const coords = downsampled.map(p => `${p.lng},${p.lat}`).join(';');
-      
-      try {
-        const res = await fetch(`https://router.project-osrm.org/match/v1/foot/${coords}?geometries=geojson`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.code === 'Ok' && data.matchings && data.matchings.length > 0) {
-            const newPath = data.matchings[0].geometry.coordinates.map(coord => ({
-              lat: coord[1],
-              lng: coord[0]
-            }));
-            // Replace the optimistic path with the snapped AI path
-            setTrailStrokes(prev => prev.map(s => s.id === strokeId ? { ...s, path: newPath } : s));
-            return;
-          }
-        }
-      } catch (err) {
-        console.error("OSRM Match error:", err);
-      }
-    }
+    setTrailStrokes(prev => [...prev, { type: currentTrailType, path }]);
   };
 
   const handleLoginSuccess = async (credentialResponse) => {
