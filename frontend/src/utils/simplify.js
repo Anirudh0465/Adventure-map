@@ -2,7 +2,7 @@
 // the corners (Chaikin). Works on {x, y} points in screen pixels so the result
 // looks the same at every zoom level.
 
-function sqSegDist(p, a, b) {
+export function sqSegDist(p, a, b) {
   let x = a.x, y = a.y;
   let dx = b.x - x, dy = b.y - y;
   if (dx !== 0 || dy !== 0) {
@@ -53,4 +53,49 @@ export function smoothPoints(points, iterations = 2) {
     pts = out;
   }
   return pts;
+}
+
+// ---- Geographic helpers (lat/lng in degrees) ----
+
+export function haversine(a, b) {
+  const R = 6371000;
+  const rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad;
+  const dLng = (b.lng - a.lng) * rad;
+  const h = Math.sin(dLat / 2) ** 2 +
+    Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+// RDP on a lat/lng path with the tolerance given in metres. Returns the
+// original point objects (no re-projection), so endpoints are untouched.
+export function simplifyLatLng(path, toleranceMeters = 5) {
+  if (path.length <= 2) return path;
+  const lat0 = path[0].lat * Math.PI / 180;
+  const pts = path.map(p => ({
+    x: p.lng * Math.cos(lat0) * 111320,
+    y: p.lat * 110540,
+    p
+  }));
+  return simplifyPoints(pts, toleranceMeters).map(o => o.p);
+}
+
+// Parse a GPX document into stroke paths and waypoints.
+export function parseGpx(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.querySelector('parsererror')) throw new Error('Not a valid GPX file');
+
+  const readPoints = (container, tag) =>
+    Array.from(container.getElementsByTagName(tag))
+      .map(n => ({ lat: parseFloat(n.getAttribute('lat')), lng: parseFloat(n.getAttribute('lon')) }))
+      .filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lng));
+
+  let strokes = Array.from(doc.getElementsByTagName('trkseg')).map(seg => readPoints(seg, 'trkpt'));
+  if (strokes.every(s => s.length < 2)) {
+    strokes = Array.from(doc.getElementsByTagName('rte')).map(r => readPoints(r, 'rtept'));
+  }
+  strokes = strokes.filter(s => s.length >= 2);
+
+  const waypoints = readPoints(doc.documentElement, 'wpt');
+  return { strokes, waypoints };
 }

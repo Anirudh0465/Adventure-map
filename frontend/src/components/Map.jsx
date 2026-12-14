@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { simplifyPoints, smoothPoints } from '../utils/simplify';
+import { simplifyPoints, smoothPoints, sqSegDist } from '../utils/simplify';
 
 const streetStyle = {
   version: 8,
@@ -36,7 +36,9 @@ const satelliteStyle = {
   layers: [{ id: 'satellite-layer', type: 'raster', source: 'satellite', minzoom: 0, maxzoom: 19 }]
 };
 
-export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 'street', trailStrokes = [], trailPOIs = [], selectedLocation = null, isDrawingFreehand = false, onDrawFreehand }) {
+export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 'street', trailStrokes = [], trailPOIs = [], selectedLocation = null, isDrawingFreehand = false, onDrawFreehand,
+  draftPath = [], editMode = false, selectedStrokeIndex = null, selectedVertex = null,
+  onSelectStroke, onSelectVertex, onMovePoint, fitTarget = null }) {
   const mapContainer = useRef(null);
   const map = useRef(null);
   const [lng] = useState(0); // Center of globe
@@ -47,13 +49,24 @@ export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 
   const onMapClickRef = useRef(onMapClick);
   const isDrawingRef = useRef(false);
   const activePathRef = useRef([]);
+  const editModeRef = useRef(editMode);
+  const strokesRef = useRef(trailStrokes);
+  const onSelectStrokeRef = useRef(onSelectStroke);
+  const onSelectVertexRef = useRef(onSelectVertex);
+  const onMovePointRef = useRef(onMovePoint);
+  const vertexMarkersRef = useRef([]);
   const [activePath, setActivePath] = useState([]);
   const [renderTick, setRenderTick] = useState(0);
   const [portalTarget, setPortalTarget] = useState(null);
 
   useEffect(() => {
     onMapClickRef.current = onMapClick;
-  }, [onMapClick]);
+    editModeRef.current = editMode;
+    strokesRef.current = trailStrokes;
+    onSelectStrokeRef.current = onSelectStroke;
+    onSelectVertexRef.current = onSelectVertex;
+    onMovePointRef.current = onMovePoint;
+  });
 
   useEffect(() => {
     if (map.current) return; // initialize map only once
@@ -83,6 +96,19 @@ export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 
     });
 
     map.current.on('click', (e) => {
+      // Edit mode: clicking selects the nearest stroke (within 12px) instead of dropping anything
+      if (editModeRef.current) {
+        let best = null, bestDist = 12 * 12;
+        strokesRef.current.forEach((stroke, si) => {
+          const px = (stroke.path || []).map(p => map.current.project([p.lng, p.lat]));
+          for (let i = 0; i < px.length - 1; i++) {
+            const d = sqSegDist(e.point, px[i], px[i + 1]);
+            if (d < bestDist) { bestDist = d; best = si; }
+          }
+        });
+        if (onSelectStrokeRef.current) onSelectStrokeRef.current(best);
+        return;
+      }
       if (onMapClickRef.current) {
         onMapClickRef.current(e.lngLat, false);
       }
@@ -198,6 +224,53 @@ export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 
       map.current.off('touchend', onMouseUp);
     };
   }, [isDrawingFreehand, onDrawFreehand]);
+
+  // Draggable vertex handles for the selected stroke (edit mode)
+  const selectedPointCount = trailStrokes[selectedStrokeIndex]?.path?.length ?? 0;
+  useEffect(() => {
+    if (!map.current) return;
+    vertexMarkersRef.current.forEach(m => m.remove());
+    vertexMarkersRef.current = [];
+    if (!editMode || selectedStrokeIndex === null || selectedPointCount === 0) return;
+
+    const strokeIdx = selectedStrokeIndex;
+    const path = strokesRef.current[strokeIdx]?.path || [];
+    path.forEach((pt, i) => {
+      const el = document.createElement('div');
+      el.style.cssText = 'width:14px;height:14px;border-radius:50%;background:#fff;border:3px solid #111;cursor:grab;box-shadow:0 1px 3px rgba(0,0,0,.5);z-index:6;';
+      el.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (onSelectVertexRef.current) onSelectVertexRef.current(i);
+      });
+      const marker = new maplibregl.Marker({ element: el, draggable: true })
+        .setLngLat([pt.lng, pt.lat])
+        .addTo(map.current);
+      marker.on('drag', () => {
+        const ll = marker.getLngLat();
+        if (onMovePointRef.current) onMovePointRef.current(strokeIdx, i, { lat: ll.lat, lng: ll.lng });
+      });
+      vertexMarkersRef.current.push(marker);
+    });
+    return () => {
+      vertexMarkersRef.current.forEach(m => m.remove());
+      vertexMarkersRef.current = [];
+    };
+  }, [editMode, selectedStrokeIndex, selectedPointCount]);
+
+  // Highlight the selected vertex handle
+  useEffect(() => {
+    vertexMarkersRef.current.forEach((m, i) => {
+      m.getElement().style.background = i === selectedVertex ? '#8B5CF6' : '#fff';
+    });
+  }, [selectedVertex, selectedPointCount, selectedStrokeIndex, editMode]);
+
+  // Zoom to an imported trail
+  useEffect(() => {
+    if (!map.current || !fitTarget || !fitTarget.points?.length) return;
+    const b = new maplibregl.LngLatBounds();
+    fitTarget.points.forEach(p => b.extend([p.lng, p.lat]));
+    map.current.fitBounds(b, { padding: 80, maxZoom: 17, duration: 800 });
+  }, [fitTarget]);
 
   useEffect(() => {
     if (!map.current) return;
@@ -350,6 +423,14 @@ export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 
             return connections;
           })()}
 
+          {/* Highlight under the selected stroke */}
+          {selectedStrokeIndex !== null && trailStrokes[selectedStrokeIndex]?.path?.length > 1 && (
+            <path
+              d={`M ${trailStrokes[selectedStrokeIndex].path.map(p => projectToSVG(p.lng, p.lat)).map(p => `${p.x},${p.y}`).join(' L ')}`}
+              fill="none" stroke="#FFFFFF" strokeWidth="12" strokeOpacity="0.85" strokeLinecap="round" strokeLinejoin="round"
+            />
+          )}
+
           {/* Draw the actual strokes */}
           {trailStrokes.map((stroke, i) => {
             if (!stroke.path || stroke.path.length < 2) return null;
@@ -361,6 +442,21 @@ export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 
             return <path key={`stroke-${i}`} d={d} fill="none" stroke={strokeColor} strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />;
           })}
           
+          {/* Waypoint draft (click-to-place mode) */}
+          {draftPath.length > 0 && (() => {
+            const pts = draftPath.map(p => projectToSVG(p.lng, p.lat));
+            return (
+              <>
+                {pts.length > 1 && (
+                  <path d={`M ${pts.map(p => `${p.x},${p.y}`).join(' L ')}`} fill="none" stroke="#3B82F6" strokeWidth="6" strokeDasharray="8 6" strokeLinecap="round" strokeLinejoin="round" />
+                )}
+                {pts.map((p, i) => (
+                  <circle key={`draft-${i}`} cx={p.x} cy={p.y} r="6" fill="#FFFFFF" stroke="#111111" strokeWidth="3" />
+                ))}
+              </>
+            );
+          })()}
+
           {/* Active Path being drawn */}
           {activePath.length > 1 && (
             <path 

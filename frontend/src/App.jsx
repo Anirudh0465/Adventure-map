@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { GoogleOAuthProvider, GoogleLogin } from '@react-oauth/google';
 import Map from './components/Map';
+import { simplifyLatLng, parseGpx, haversine } from './utils/simplify';
 import './index.css';
 
 // We load this from the environment variables (e.g. .env file or Render dashboard)
@@ -18,7 +19,11 @@ function App() {
   const [mapTheme, setMapTheme] = useState('street'); // 'street' or 'satellite'
   const [showProfile, setShowProfile] = useState(false);
   const [isDrawingTrail, setIsDrawingTrail] = useState(false);
-  const [drawingMode, setDrawingMode] = useState('path'); // 'path' or 'poi'
+  const [drawingMode, setDrawingModeRaw] = useState('path'); // 'path' | 'waypoint' | 'edit' | 'poi'
+  const [draftPoints, setDraftPoints] = useState([]); // waypoint mode: points not yet committed
+  const [selectedStroke, setSelectedStroke] = useState(null); // edit mode: index into trailStrokes
+  const [selectedVertex, setSelectedVertex] = useState(null);
+  const [fitTarget, setFitTarget] = useState(null);
   const [trailStrokes, setTrailStrokes] = useState([]);
   const [trailPOIs, setTrailPOIs] = useState([]);
   const [currentTrailType, setCurrentTrailType] = useState('normal'); // normal, moderate, danger
@@ -35,7 +40,7 @@ function App() {
   useEffect(() => {
     fetch('/api/places')
       .then(res => res.json())
-      .then(data => setPlaces(data))
+      .then(data => setPlaces(Array.isArray(data) ? data : []))
       .catch(err => console.error("Error fetching places:", err));
   }, []);
 
@@ -48,6 +53,8 @@ function App() {
       if (!isDoubleClick) {
         if (drawingMode === 'poi') {
           setTrailPOIs([...trailPOIs, { lat: lngLat.lat, lng: lngLat.lng, poiType: currentPoiType }]);
+        } else if (drawingMode === 'waypoint') {
+          setDraftPoints(prev => [...prev, { lat: lngLat.lat, lng: lngLat.lng }]);
         }
       }
       return;
@@ -68,6 +75,89 @@ function App() {
   const handleDrawFreehand = (path) => {
     if (path.length <= 1) return;
     setTrailStrokes(prev => [...prev, { type: currentTrailType, path }]);
+  };
+
+  const setDrawingMode = (mode) => {
+    setDrawingModeRaw(mode);
+    setDraftPoints([]);
+    setSelectedStroke(null);
+    setSelectedVertex(null);
+  };
+
+  // Waypoint mode: turn the placed points into a stroke
+  const commitDraft = () => {
+    if (draftPoints.length < 2) return;
+    setTrailStrokes(prev => [...prev, { type: currentTrailType, path: draftPoints }]);
+    setDraftPoints([]);
+  };
+
+  // Edit mode helpers
+  const selectStroke = (idx) => {
+    setSelectedStroke(idx);
+    setSelectedVertex(null);
+  };
+
+  const movePoint = (strokeIdx, pointIdx, pos) => {
+    setTrailStrokes(prev => prev.map((s, i) => i !== strokeIdx ? s : {
+      ...s, path: s.path.map((p, j) => j === pointIdx ? pos : p)
+    }));
+  };
+
+  const setStrokeType = (type) => {
+    if (selectedStroke === null) return;
+    setTrailStrokes(prev => prev.map((s, i) => i === selectedStroke ? { ...s, type } : s));
+  };
+
+  const deleteSelectedStroke = () => {
+    if (selectedStroke === null) return;
+    setTrailStrokes(prev => prev.filter((_, i) => i !== selectedStroke));
+    selectStroke(null);
+  };
+
+  const deleteSelectedVertex = () => {
+    if (selectedStroke === null || selectedVertex === null) return;
+    setTrailStrokes(prev => prev.map((s, i) => (i !== selectedStroke || s.path.length <= 2) ? s : {
+      ...s, path: s.path.filter((_, j) => j !== selectedVertex)
+    }));
+    setSelectedVertex(null);
+  };
+
+  // Split the selected stroke in two at the selected vertex (each half can then get its own difficulty)
+  const splitAtVertex = () => {
+    if (selectedStroke === null || selectedVertex === null) return;
+    setTrailStrokes(prev => {
+      const s = prev[selectedStroke];
+      if (!s || selectedVertex <= 0 || selectedVertex >= s.path.length - 1) return prev;
+      const a = { ...s, path: s.path.slice(0, selectedVertex + 1) };
+      const b = { ...s, path: s.path.slice(selectedVertex) };
+      return [...prev.slice(0, selectedStroke), a, b, ...prev.slice(selectedStroke + 1)];
+    });
+    setSelectedVertex(null);
+  };
+
+  const handleGpxFile = async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const { strokes, waypoints } = parseGpx(await file.text());
+      if (strokes.length === 0 && waypoints.length === 0) {
+        alert("No tracks or waypoints found in that GPX file.");
+        return;
+      }
+      const newStrokes = strokes.map(path => {
+        // Thin the track, loosening the tolerance until it is a sensible size
+        let tol = 5, out = simplifyLatLng(path, tol);
+        while (out.length > 500 && tol < 200) { tol *= 2; out = simplifyLatLng(path, tol); }
+        return { type: currentTrailType, path: out };
+      });
+      const newPOIs = waypoints.slice(0, 20).map(w => ({ ...w, poiType: 'poi' }));
+      setTrailStrokes(prev => [...prev, ...newStrokes]);
+      setTrailPOIs(prev => [...prev, ...newPOIs]);
+      setFitTarget({ points: [...newStrokes.flatMap(s => s.path), ...newPOIs] });
+    } catch (err) {
+      alert("Could not read that GPX file: " + err.message);
+    }
   };
 
   const handleLoginSuccess = async (credentialResponse) => {
@@ -229,10 +319,17 @@ function App() {
       setTrailStrokes(prev => [...prev, { type: currentTrailType, path: [] }]);
       
       const id = navigator.geolocation.watchPosition((position) => {
-        const { latitude, longitude } = position.coords;
+        const { latitude, longitude, accuracy } = position.coords;
+        if (accuracy > 30) return; // ignore poor fixes
         setTrailStrokes(prev => {
           const newStrokes = [...prev];
           const lastStrokeIndex = newStrokes.length - 1;
+          const lastPath = newStrokes[lastStrokeIndex]?.path;
+          // ignore GPS jitter while standing still
+          if (lastPath && lastPath.length > 0 &&
+              haversine(lastPath[lastPath.length - 1], { lat: latitude, lng: longitude }) < 4) {
+            return prev;
+          }
           if (lastStrokeIndex >= 0) {
             newStrokes[lastStrokeIndex] = {
               ...newStrokes[lastStrokeIndex],
@@ -249,6 +346,13 @@ function App() {
       setIsTracking(true);
     } else {
       if (trackingId !== null) navigator.geolocation.clearWatch(trackingId);
+      // Clean up the recording: drop it if empty, otherwise thin it out
+      setTrailStrokes(prev => {
+        const last = prev[prev.length - 1];
+        if (!last) return prev;
+        if (last.path.length < 2) return prev.slice(0, -1);
+        return [...prev.slice(0, -1), { ...last, path: simplifyLatLng(last.path, 4) }];
+      });
       setIsTracking(false);
       setTrackingId(null);
     }
@@ -343,6 +447,14 @@ function App() {
             trailPOIs={(isAddingPlace || isEditingPlace) ? trailPOIs : (selectedPlace?.trailPOIs || [])}
             selectedLocation={(isAddingPlace || isEditingPlace) ? selectedLocation : (selectedPlace?.coordinates || null)}
             isDrawingFreehand={isDrawingTrail && drawingMode === 'path'}
+            draftPath={isDrawingTrail && drawingMode === 'waypoint' ? draftPoints : []}
+            editMode={isDrawingTrail && drawingMode === 'edit'}
+            selectedStrokeIndex={isDrawingTrail && drawingMode === 'edit' ? selectedStroke : null}
+            selectedVertex={selectedVertex}
+            onSelectStroke={selectStroke}
+            onSelectVertex={setSelectedVertex}
+            onMovePoint={movePoint}
+            fitTarget={fitTarget}
             onDrawFreehand={handleDrawFreehand}
             currentDrawingType={currentTrailType}
           />
@@ -434,15 +546,19 @@ function App() {
                   ) : (
                     <div style={{ padding: '10px', background: 'rgba(255,255,255,0.05)', borderRadius: '8px' }}>
                       <p style={{ fontSize: '0.8rem', marginBottom: '10px', color: 'var(--accent-primary)' }}>
-                        {drawingMode === 'path' ? "Click and hold to paint a path." : "Click map to drop POI pins."}
+                        {drawingMode === 'path' && "Click and hold to paint a path."}
+                        {drawingMode === 'waypoint' && "Click to place points, then press Finish segment."}
+                        {drawingMode === 'edit' && "Click a trail to select it. Drag its dots to reshape it."}
+                        {drawingMode === 'poi' && "Click map to drop POI pins."}
                       </p>
                       
-                      <div style={{ display: 'flex', gap: '10px', marginBottom: '10px' }}>
-                        <button type="button" className={drawingMode === 'path' ? 'btn-primary' : 'btn-secondary'} style={{ flex: 1, padding: '4px' }} onClick={() => setDrawingMode('path')}>Path</button>
-                        <button type="button" className={drawingMode === 'poi' ? 'btn-primary' : 'btn-secondary'} style={{ flex: 1, padding: '4px' }} onClick={() => setDrawingMode('poi')}>Pins</button>
+                      <div style={{ display: 'flex', gap: '6px', marginBottom: '10px' }}>
+                        {[['path', 'Draw'], ['waypoint', 'Points'], ['edit', 'Edit'], ['poi', 'Pins']].map(([mode, label]) => (
+                          <button key={mode} type="button" className={drawingMode === mode ? 'btn-primary' : 'btn-secondary'} style={{ flex: 1, padding: '4px', fontSize: '0.8rem' }} onClick={() => setDrawingMode(mode)}>{label}</button>
+                        ))}
                       </div>
 
-                      {drawingMode === 'path' ? (
+                      {(drawingMode === 'path' || drawingMode === 'waypoint') && (
                         <select 
                           className="form-control" 
                           value={currentTrailType} 
@@ -453,7 +569,9 @@ function App() {
                           <option value="moderate">Moderate Zone (Yellow)</option>
                           <option value="danger">Hard/Danger Zone (Red)</option>
                         </select>
-                      ) : (
+                      )}
+
+                      {drawingMode === 'poi' && (
                         <select 
                           className="form-control" 
                           value={currentPoiType} 
@@ -466,23 +584,65 @@ function App() {
                         </select>
                       )}
 
+                      {drawingMode === 'waypoint' && (
+                        <button type="button" className="btn-primary" disabled={draftPoints.length < 2} onClick={commitDraft} style={{ width: '100%', marginBottom: '10px', fontSize: '0.8rem', padding: '6px 8px' }}>
+                          Finish segment ({draftPoints.length} points)
+                        </button>
+                      )}
+
+                      {drawingMode === 'edit' && (
+                        <div style={{ marginBottom: '10px' }}>
+                          {selectedStroke === null || !trailStrokes[selectedStroke] ? (
+                            <p style={{ fontSize: '0.75rem', opacity: 0.7 }}>No trail selected.</p>
+                          ) : (
+                            <>
+                              <div style={{ display: 'flex', gap: '6px', marginBottom: '8px' }}>
+                                {[['normal', 'Blue', '#3B82F6'], ['moderate', 'Yellow', '#EAB308'], ['danger', 'Red', '#EF4444']].map(([type, label, color]) => (
+                                  <button key={type} type="button" onClick={() => setStrokeType(type)}
+                                    style={{ flex: 1, padding: '4px', fontSize: '0.75rem', borderRadius: '6px', cursor: 'pointer', color: '#fff', background: color, border: trailStrokes[selectedStroke].type === type ? '3px solid #fff' : '3px solid transparent' }}>
+                                    {label}
+                                  </button>
+                                ))}
+                              </div>
+                              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                <button type="button" className="btn-secondary" disabled={selectedVertex === null || selectedVertex <= 0 || selectedVertex >= trailStrokes[selectedStroke].path.length - 1} onClick={splitAtVertex} style={{ flex: 1, fontSize: '0.75rem', padding: '4px 6px' }}>Split here</button>
+                                <button type="button" className="btn-secondary" disabled={selectedVertex === null || trailStrokes[selectedStroke].path.length <= 2} onClick={deleteSelectedVertex} style={{ flex: 1, fontSize: '0.75rem', padding: '4px 6px' }}>Delete point</button>
+                                <button type="button" className="btn-secondary" onClick={deleteSelectedStroke} style={{ flex: 1, fontSize: '0.75rem', padding: '4px 6px' }}>Delete trail</button>
+                              </div>
+                              <p style={{ fontSize: '0.7rem', opacity: 0.7, marginTop: '6px' }}>Click a dot to select a point, then split or delete it.</p>
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                      {drawingMode !== 'edit' && (
+                        <label className="btn-secondary" style={{ display: 'block', textAlign: 'center', cursor: 'pointer', marginBottom: '10px', fontSize: '0.8rem', padding: '6px 8px' }}>
+                          Import GPX file
+                          <input type="file" accept=".gpx,application/gpx+xml,text/xml" onChange={handleGpxFile} style={{ display: 'none' }} />
+                        </label>
+                      )}
+
                       <div style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
+                        {drawingMode !== 'edit' && (
                         <button 
                           type="button" 
                           className="btn-secondary" 
                           onClick={() => {
-                            if (drawingMode === 'path') {
-                              setTrailStrokes(prev => prev.slice(0, -1));
-                            } else {
+                            if (drawingMode === 'poi') {
                               setTrailPOIs(prev => prev.slice(0, -1));
+                            } else if (drawingMode === 'waypoint' && draftPoints.length > 0) {
+                              setDraftPoints(prev => prev.slice(0, -1));
+                            } else {
+                              setTrailStrokes(prev => prev.slice(0, -1));
                             }
                           }} 
                           style={{ flex: 1, fontSize: '0.8rem', padding: '6px 8px' }}
                         >
                           Undo
                         </button>
-                        <button type="button" className="btn-secondary" onClick={() => { setIsDrawingTrail(false); setTrailStrokes([]); setTrailPOIs([]); }} style={{ flex: 1, fontSize: '0.8rem', padding: '6px 8px' }}>Clear All</button>
-                        <button type="button" className="btn-primary" onClick={() => setIsDrawingTrail(false)} style={{ flex: 1, fontSize: '0.8rem', padding: '6px 8px' }}>Done</button>
+                        )}
+                        <button type="button" className="btn-secondary" onClick={() => { setIsDrawingTrail(false); setTrailStrokes([]); setTrailPOIs([]); setDraftPoints([]); setSelectedStroke(null); setSelectedVertex(null); }} style={{ flex: 1, fontSize: '0.8rem', padding: '6px 8px' }}>Clear All</button>
+                        <button type="button" className="btn-primary" onClick={() => { setIsDrawingTrail(false); setDraftPoints([]); setSelectedStroke(null); setSelectedVertex(null); }} style={{ flex: 1, fontSize: '0.8rem', padding: '6px 8px' }}>Done</button>
                       </div>
 
                       {drawingMode === 'path' && (
