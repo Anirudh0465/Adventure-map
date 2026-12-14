@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
+import { simplifyPoints, smoothPoints } from '../utils/simplify';
 
 const streetStyle = {
   version: 8,
@@ -45,6 +46,7 @@ export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 
   const poiMarkersRef = useRef([]); // track POI pins
   const onMapClickRef = useRef(onMapClick);
   const isDrawingRef = useRef(false);
+  const activePathRef = useRef([]);
   const [activePath, setActivePath] = useState([]);
   const [renderTick, setRenderTick] = useState(0);
   const [portalTarget, setPortalTarget] = useState(null);
@@ -148,25 +150,34 @@ export default function Map({ places, onMapClick, onMarkerClick, mapStyleType = 
       if (e.originalEvent.detail > 1) return; // ignore double click
       e.preventDefault();
       isDrawingRef.current = true;
-      setActivePath([{ lat: e.lngLat.lat, lng: e.lngLat.lng }]);
+      activePathRef.current = [{ lat: e.lngLat.lat, lng: e.lngLat.lng }];
+      setActivePath(activePathRef.current);
     };
 
     const onMouseMove = (e) => {
       if (!isDrawingFreehand || !isDrawingRef.current) return;
       e.preventDefault();
-      setActivePath(prev => [...prev, { lat: e.lngLat.lat, lng: e.lngLat.lng }]);
+      activePathRef.current = [...activePathRef.current, { lat: e.lngLat.lat, lng: e.lngLat.lng }];
+      setActivePath(activePathRef.current);
     };
 
-    const onMouseUp = (e) => {
+    const onMouseUp = () => {
       if (!isDrawingFreehand || !isDrawingRef.current) return;
       isDrawingRef.current = false;
-      
-      setActivePath(current => {
-        if (current.length > 1 && onDrawFreehand) {
-          onDrawFreehand([...current]);
-        }
-        return [];
-      });
+
+      // Side effects must not run inside a state updater (StrictMode double-invokes them)
+      const finished = activePathRef.current;
+      activePathRef.current = [];
+      setActivePath([]);
+      if (finished.length > 1 && onDrawFreehand) {
+        // Simplify + smooth in pixel space, then convert back to lat/lng
+        const px = finished.map(p => map.current.project([p.lng, p.lat]));
+        const cleaned = smoothPoints(simplifyPoints(px, 3), 2).map(p => {
+          const ll = map.current.unproject([p.x, p.y]);
+          return { lat: ll.lat, lng: ll.lng };
+        });
+        onDrawFreehand(cleaned);
+      }
     };
 
     map.current.on('mousedown', onMouseDown);
